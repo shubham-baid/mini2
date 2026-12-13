@@ -1,280 +1,94 @@
-# Mini 2 Design Plan
+# Mini2: V1 Design Plan
 
-> Short discussion draft for the team. Assignment details are in
-> [`mini_2_overview.md`](../mini_2_overview.md).
+**Stage 1: Build the minimum working library.** Then read [focus options](mini_2_focus_options.md) and the [chosen focus plan](mini_2_scheduling_plan.md).
 
-## The idea in one minute
+**Progress:** steps 1-4 are implemented and tested, including remote operations, failure replies, deadlines, and shutdown with active calls. Tests use local processes; two-computer verification is the remaining V1 step. Async/scheduling remain Stage 2.
 
-Build a C++ library that lets one process read or update a memory region owned
-by another process.
+## 1. What we are building
 
-Every process is a peer. It owns local memory, accepts operations from other
-peers, and can issue operations to them. There is no central server, database,
-cache, or message broker.
+A C++ library that lets a process read and update memory owned by another process. Each process is a **peer**: it owns local memory and can access other peers' memory.
+
+Example: two services share a byte buffer and an atomic counter without writing networking code themselves.
+
+V1 supports named memory regions, blocking `put/get`, and atomic `fetch_add`. Deliver a reusable library tested on at least two networked computers.
+
+## 2. Simple design
 
 ```text
-Application A                           Application B
-     │                                       │
-Mini 2 library                         Mini 2 library
-     │                                       │
-Local regions  ◄──── peer network ────► Local regions
+Application -> Node / Region -> local memory or gRPC -> owner's RegionRegistry
 ```
 
-The first version should provide:
-
-- named memory regions;
-- remote `put` and `get`;
-- one atomic counter operation;
-- clear errors and timeouts;
-- tests on at least two computers;
-- latency and throughput measurements.
-
-We are building a small PGAS-like experiment, not all of OpenSHMEM.
-
-## What the assignment requires
-
-- A reusable C++ `.a` or `.so` library.
-- Non-REST, non-WebSocket communication.
-- A peer-based design with no central point of failure.
-- No OpenMPI, cache, database, or message queue implementation.
-- A small dependency footprint.
-- Tests on two or more networked computers.
-- A report, presentation, and live demonstration.
-
-## Proposed V1
-
-These are our proposed choices, not fixed assignment requirements:
-
-| Area | Proposal |
+| Decision | V1 choice |
 |---|---|
-| Membership | Fixed peers loaded from a config file |
-| Address | Peer ID + region name + byte offset |
-| Ownership | One peer owns each region |
-| `put` | Blocking; returns after remote memory is updated |
-| `get` | Blocking; returns a copied snapshot |
-| Concurrency | Lock each region while accessing it |
-| Atomic operation | `fetch_add<uint64_t>` |
-| Transport | gRPC if expected by the course; otherwise consider TCP |
+| Peers | Fixed peer list in a config file |
+| Region owner | Compute from its name using one stable hash and the same ordered peer list |
+| Address | `Region` handle stores owner, name, and size; no cross-machine pointers |
+| Storage | Existing fixed-size, zero-filled byte regions; 64 MiB per-region limit by default |
+| Concurrency | Existing lock per region |
+| Communication | gRPC; generated types stay inside the library |
 
-Example configuration:
+Every peer runs the same library. There is no central directory, database, cache, or message broker. An owner's regions become unavailable if it fails; V1 has no replicas. With gRPC, the destination library handles requests even though the application does not call `receive()`.
+
+## 3. Public API and contracts
+
+| Proposed call | Returns and guarantees |
+|---|---|
+| `Node::start_from_file(path)` | `Result<unique_ptr<Node>>`; starts local listener and loads peers |
+| `node->create_region(name, size)` | `Result<Region>`; creates zero-filled memory at its calculated owner; rejects duplicates |
+| `node->open_region(name)` | `Result<Region>`; opens existing memory without resetting it |
+| `region.put(offset, bytes)` | `Status`; success means the owner finished copying all bytes |
+| `region.get(offset, length)` | `Result<Bytes>`; returns an independent snapshot |
+| `region.fetch_add(offset, increment)` | `Result<uint64_t>`; atomically increments a counter and returns its old value |
+
+- Check `ok()` before using `value()`. Return errors for invalid regions/ranges, unavailable peers, resource limits, and deadlines.
+- Each operation is protected by the region lock. Concurrent operations have no promised order; a separate get/modify/put sequence is not atomic.
+- Counters occupy eight little-endian bytes at an offset divisible by eight; addition wraps modulo 2^64.
+- Remote calls have a fixed two-second deadline. A lost reply or timeout after sending a mutation does not prove it failed; do not automatically retry mutations.
+- Keep the node alive while using its handles. Destroying it closes the listener and rejects new handle calls with `node_closed`; calls already in progress retain their state until they return. Shutdown joins incoming handlers before freeing storage.
+
+## 4. Example for a library user
+
+Each computer uses its own `self` ID and the same peer list:
 
 ```text
 self=0
-peer=0,192.168.1.10,50050
-peer=1,192.168.1.11,50051
+peer=0,192.168.10.1,50051
+peer=1,192.168.10.2,50051
 ```
 
-## How users would use it
+Proposed usage inside an application function:
 
 ```cpp
-auto node = dsm::Node::start(config).value();
-node->create_region("counter", sizeof(std::uint64_t));
+auto started = dsm::Node::start_from_file("peers.conf");
+if (!started.ok()) return started.status();
+auto node = std::move(started.value());
 
-node->put_value<std::uint64_t>(
-    {.peer = 1, .region = "counter", .offset = 0},
-    42
-);
+auto created = node->create_region("shared.data", 1024);
+if (!created.ok()) return created.status();
+auto region = std::move(created.value());
 
-auto value = node->get_value<std::uint64_t>(
-    {.peer = 1, .region = "counter", .offset = 0}
-);
+auto written = region.put(0, dsm::Bytes{1, 2, 3});
+if (!written.ok()) return written;
+auto read = region.get(0, 3);
+if (!read.ok()) return read.status(); // read.value() contains {1, 2, 3}
 ```
 
-The user should not write connection, RPC, server, or serialization code.
+Another peer uses `open_region("shared.data")` to access the same memory. Create an eight-byte region and call `fetch_add(0, 1)` to use it as a shared counter. Applications supply byte data; general C++ object serialization is outside V1.
 
-## Memory model
+## 5. Implementation order
 
-Do not send pointers between machines. A pointer from one process is not valid
-inside another process.
+| Step | Work | Finished when |
+|---|---|---|
+| 1 (done) | Reuse `RegionRegistry`, `Status`, and `Result` | Existing local tests pass |
+| 2 (done) | Add `Node`, config parsing, owner lookup, and `Region` | All peers calculate the same owner |
+| 3 (done) | Add gRPC create/open/put/get/fetch-add handlers | Two local processes share memory correctly |
+| 4 (done) | Review deadlines, error mapping, and clean shutdown | Lost replies, uncertain mutations, and shutdown with active calls are tested |
+| 5 | Run on two computers | Bidirectional writes/reads and concurrent counter updates are correct |
 
-Use a logical address:
+Keep the current CMake library target. Add the protocol and concrete gRPC implementation; introduce extra abstractions only when needed. Keep gRPC/protobuf as the networking dependencies and leave `play/` as a separate experiment.
 
-```cpp
-struct GlobalAddress {
-    PeerId peer;
-    std::string region;
-    std::size_t offset;
-};
-```
+**Required checks:** duplicate/missing regions, boundary and overflow rejection, complete snapshots during concurrent writes, unique fetch-add results, and peer failure. Repeat core checks across the network.
 
-For example, `(1, "orders", 128)` means byte 128 of the `orders` region owned
-by peer 1.
+V1 ends here. Async calls, queues, scheduling research, performance criteria, and the presentation demo belong to the [focus plan](mini_2_scheduling_plan.md).
 
-Regions are authoritative at their owner. V1 has no replicas or caches, so it
-does not need a cache-coherence protocol.
-
-## Core API contracts
-
-### `put`
-
-- Validate the peer, region, offset, and length.
-- Lock the destination region and copy the full value.
-- Return success only after the remote copy is complete.
-
-### `get`
-
-- Validate the peer, region, offset, and length.
-- Lock the region while copying.
-- Return one snapshot; a later write may immediately change the region.
-
-### Concurrent writes
-
-- Each operation is protected by the region lock.
-- Concurrent operations from different peers have no guaranteed order.
-- For overlapping writes, the last serialized write determines the final data.
-
-### Atomic counter
-
-`fetch_add<uint64_t>` must read, update, and return the previous value as one
-locked operation.
-
-### Errors
-
-Expected errors should be returned, not crash the process:
-
-```text
-invalid peer
-duplicate or missing region
-out-of-bounds access
-invalid atomic alignment
-timeout
-peer unavailable
-transport failure
-```
-
-## Internal design
-
-```text
-Public C++ API
-      │
-Validation and typed helpers
-      │
-      ├── local request ──► RegionRegistry
-      │
-      └── remote request ─► Transport ─► Peer ─► RegionRegistry
-```
-
-| Component | Job |
-|---|---|
-| `Node` | Public lifecycle and operations |
-| `RegionRegistry` | Own, validate, read, and write regions |
-| `PeerDirectory` | Map peer IDs to network endpoints |
-| `Transport` | Internal communication boundary |
-| `GrpcTransport` | Connections, handlers, deadlines, and RPC errors |
-| `Status` / `Result<T>` | Return usable success and failure information |
-
-If we use gRPC, its generated types must remain private. Application developers
-should see only our C++ API.
-
-## Build it in this order
-
-1. **Local region registry**
-   - Create regions, read/write bytes, lock access, and reject invalid ranges.
-
-2. **Peer health check**
-   - Run two processes locally and verify bidirectional communication.
-
-3. **Remote `put`**
-   - Peer 0 updates peer 1's region and receives an acknowledgement.
-
-4. **Remote `get`**
-   - Peer 0 retrieves a correct snapshot from peer 1.
-
-5. **Atomic counter**
-   - Multiple threads and peers increment one counter without lost updates.
-
-6. **Two-computer test**
-   - Repeat the correct baseline on separate networked computers.
-
-7. **Measure performance**
-   - Benchmark only after correctness tests pass.
-
-## Essential tests
-
-- Valid and invalid region creation.
-- First byte, last byte, and exact-boundary access.
-- Out-of-bounds and integer-overflow rejection.
-- Remote put and get in both directions.
-- Missing and unavailable peers.
-- Concurrent disjoint and overlapping writes.
-- Atomic counter with multiple callers.
-- The same core tests on two computers.
-
-Correctness, performance, and scalability are different:
-
-- **Correctness:** Is the final value right?
-- **Performance:** How long did the operation take?
-- **Scalability:** What changes with more callers, peers, or data?
-
-## Measurements
-
-Test payloads such as:
-
-```text
-8 B, 64 B, 1 KiB, 4 KiB, 64 KiB, 1 MiB
-```
-
-Report:
-
-- median and p95 latency;
-- operations per second;
-- useful bytes per second;
-- results with one and multiple client threads;
-- results for one hot region versus separate regions.
-
-Possible bottlenecks include RPC overhead, copying, region-lock contention,
-server threads, network bandwidth, and memory bandwidth. Measure before deciding
-which one is responsible.
-
-## What V1 will not do
-
-- Full OpenSHMEM compatibility.
-- Raw pointers across machines.
-- Dynamic membership.
-- Replication or persistence.
-- Automatic failure recovery.
-- Authentication.
-- Global barriers.
-- Asynchronous operations.
-- Multiple transport implementations.
-
-These are possible future-work topics, not unfinished V1 work.
-
-## Important gRPC limitation
-
-With gRPC, the API feels one-sided because the destination application does not
-call `receive()`. However, the destination library still handles an RPC. This
-is not true hardware-level one-sided access such as RDMA.
-
-We should state this clearly in the report.
-
-## Demo plan
-
-1. Start one peer on each computer.
-2. Show their registered regions.
-3. Peer 0 writes `42` into peer 1's counter.
-4. Peer 1 shows the updated local value.
-5. Both peers concurrently increment it.
-6. Show expected and actual results.
-7. Run a short latency test.
-8. Stop one peer and show a controlled error.
-
-## Decisions for the team meeting
-
-1. Use gRPC or a smaller TCP implementation?
-2. Should successful `put` always mean remote completion?
-3. Are named regions and byte offsets sufficient?
-4. How should applications safely access local regions?
-5. What ordering should one caller receive across repeated operations?
-6. What happens if a timeout occurs after the remote write may have completed?
-7. Do we want one optional feature after V1: async put, put-with-signal, or a
-   same-host fast path?
-8. Who owns the API, transport, tests, benchmarks, report, and demo?
-
-## Next step
-
-Agree on the seven contract decisions above. Then implement and test the local
-`RegionRegistry` before adding networking.
-
-> Define the promise first. Build the smallest mechanism that keeps it. Measure
-> before optimizing.
+Assignment: [Mini2 overview](mini_2_overview.md).

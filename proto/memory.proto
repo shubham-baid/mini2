@@ -1,0 +1,36 @@
+syntax = "proto3";
+package dsm.wire;
+
+service Memory {
+  rpc Execute(Request) returns (Reply);
+}
+
+message Request {
+  enum Operation {
+    UNSPECIFIED = 0;
+    CREATE = 1;
+    OPEN = 2;
+    PUT = 3;
+    GET = 4;
+    FETCH_ADD = 5;
+  }
+  uint32 version = 1;
+  string membership = 2;
+  uint32 sender = 3;
+  uint32 receiver = 4;
+  Operation operation = 5;
+  string name = 6;
+  uint64 offset = 7;
+  uint64 size = 8;
+  bytes data = 9;
+  uint64 increment = 10;
+}
+
+message Reply {
+  // ErrorCode numbers are part of protocol version 1; append, never reorder.
+  uint32 code = 1;
+  string message = 2;
+  uint64 size = 3;
+  bytes data = 4;
+  uint64 previous = 5;
+}

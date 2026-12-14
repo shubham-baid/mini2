@@ -21,7 +21,7 @@ PeerId owner_for(const std::string& name, const std::vector<Peer>& peers);
 class GrpcPeer : public wire::Memory::CallbackService {
 public:
     GrpcPeer(PeerId self, const std::vector<Peer>& peers, RegionRegistry& regions,
-             SchedulerOptions options = {});
+             SchedulerOptions options = {}, bool verbose = false);
     ~GrpcPeer() override;
     Status start();
     void shutdown();
@@ -45,6 +45,10 @@ private:
                                      const wire::Request*, wire::Reply*) override;
     Status execute(const wire::Request&, wire::Reply&);
     Status validate(const wire::Request&) const;
+    void log_request(const wire::Request&, const wire::Reply* = nullptr,
+                     const grpc::Status* = nullptr) const noexcept;
+    void finish_incoming(grpc::ServerUnaryReactor*, const wire::Request&,
+                         const wire::Reply&, const grpc::Status&);
 
     PeerId self_;
     const std::vector<Peer>& peers_;
@@ -54,6 +58,7 @@ private:
     std::unique_ptr<grpc::Server> server_;
     PeerBudget sending_, receiving_;
     SchedulerOptions options_;
+    bool verbose_;
     Metrics metrics_;
     MemoryWorker worker_;
 };

@@ -205,7 +205,7 @@ Node::~Node() {
     state_->network->shutdown();
 }
 
-Result<std::unique_ptr<Node>> Node::start_from_file(const std::string& path) {
+Result<std::unique_ptr<Node>> Node::start_from_file(const std::string& path, bool verbose) {
     try {
         std::ifstream input(path);
         if (!input.is_open())
@@ -214,7 +214,7 @@ Result<std::unique_ptr<Node>> Node::start_from_file(const std::string& path) {
         if (!parsed.ok()) return parsed.status();
         auto state = std::move(parsed.value());
         state->network = std::make_unique<detail::GrpcPeer>(state->self, state->peers,
-                                                         state->regions, state->scheduling);
+                                                         state->regions, state->scheduling, verbose);
         const auto listening = state->network->start();
         if (!listening.ok()) return listening;
         return std::unique_ptr<Node>(new Node(std::move(state)));

@@ -1,9 +1,5 @@
 # Mini2: Chosen Focus Design Plan
 
-**Stage 2: Extend the [working V1 library](mini_2_design_plan.md).** We selected Option A (original options 1 + 2) from the [focus options](mini_2_focus_options.md): async operations plus fair scheduling.
-
-**Progress:** steps 1-4 are implemented. Step 5 has local CSV benchmarks, opt-in metrics, local tests, and a partial repeated local run. See the [README](README.md#6-run-the-benchmarks) for commands. Physical two-PC verification and final measurements remain pending.
-
 ## 1. What we are exploring
 
 A developer uploads large data batches while other services send small updates. They need to continue computing during writes, know when remote memory is updated, and keep bulk traffic from delaying everyone else.

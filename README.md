@@ -82,6 +82,17 @@ quit
 
 The read returns `OK 7 8`; the increment returns `OK 0` (the old value). `counter` is owned by peer 1, so these are remote operations. Type `help` for commands; `quit` stops each console.
 
+To see incoming operations on an owner, append `--verbose` when starting either demo:
+
+```sh
+./build/peer_demo examples/peer1.conf --verbose
+# Or: ./build/async_demo examples/peer1.conf --verbose
+```
+
+Logs go to stderr and show sender ID, operation, region, offset, byte count, and success/error. Get results show returned byte counts; atomic adds show the old value. Payload contents are not printed.
+
+Only incoming remote requests produce `RECEIVED`/`RESULT` lines; locally owned operations skip RPC. Extra `OPEN` entries are expected because the blocking demo opens regions before data commands. Owner success confirms execution, not delivery of the reply. Logging is off by default, including for benchmarks; keep it off when measuring performance.
+
 ## 5. Run the async demo
 
 Quit both earlier consoles. Start Terminal 1's owner again, then run this in Terminal 2:
@@ -137,7 +148,7 @@ cmake --build build-release --config Release --parallel 2
 
 On Windows, configure `build-release` with the vcpkg toolchain above and build with `--config Release`. The binary is `build-release/Release/dsm_bench.exe`.
 
-See the [benchmark guide](bench/README.md) for comparison commands, repeated runs, metrics, and saved results. Follow [MULTI_PC.md](MULTI_PC.md) for cross-PC checks and measurements.
+See the [benchmark guide](bench/README.md) for repeated runs, metrics, and saved results. Follow [MULTI_PC.md](MULTI_PC.md) for two-PC blocking/async tests and [three-PC DRR/SCRR commands](MULTI_PC.md#6-compare-drr-and-scrr-across-three-pcs). The three-PC helper runs bulk clients on B, an interactive client on C, and collects C's CSV automatically on B; A remains the memory owner.
 
 ## Use the library in another CMake project
 

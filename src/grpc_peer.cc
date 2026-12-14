@@ -6,8 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <sstream>
 
 namespace dsm::detail {
 namespace {
@@ -85,9 +89,9 @@ PeerId owner_for(const std::string& name, const std::vector<Peer>& peers) {
 }
 
 GrpcPeer::GrpcPeer(PeerId self, const std::vector<Peer>& peers, RegionRegistry& regions,
-                   SchedulerOptions options)
+                   SchedulerOptions options, bool verbose)
     : self_(self), peers_(peers), regions_(regions), options_(options),
-      metrics_(options.metrics), worker_(options, &metrics_) {
+      verbose_(verbose), metrics_(options.metrics), worker_(options, &metrics_) {
     grpc::ChannelArguments args;
     args.SetInt(GRPC_ARG_ENABLE_RETRIES, 0);
     args.SetMaxReceiveMessageSize(max_message_bytes);
@@ -223,9 +227,54 @@ private:
     GrpcPeer& owner_;
 };
 
+void GrpcPeer::log_request(const wire::Request& request, const wire::Reply* reply,
+                           const grpc::Status* status) const noexcept {
+    if (!verbose_) return; // No formatting, allocation, or log lock by default.
+    try {
+        const auto bytes = request.operation() == wire::Request::PUT ? request.data().size()
+            : request.operation() == wire::Request::FETCH_ADD ? 8 : request.size();
+        std::ostringstream line;
+        line << (status ? "RESULT" : "RECEIVED") << " owner=" << self_
+             << " from=" << request.sender()
+             << " op=" << wire::Request::Operation_Name(request.operation())
+             << " region=" << std::quoted(request.name())
+             << " offset=" << request.offset() << " bytes=" << bytes;
+        if (status) {
+            if (!status->ok())
+                line << " RPC_ERR " << static_cast<int>(status->error_code())
+                     << ' ' << std::quoted(status->error_message());
+            else if (reply->code() != 0)
+                line << " ERR " << reply->code() << ' ' << std::quoted(reply->message());
+            else {
+                line << " OK";
+                if (request.operation() == wire::Request::CREATE ||
+                    request.operation() == wire::Request::OPEN) line << " size=" << reply->size();
+                else if (request.operation() == wire::Request::GET)
+                    line << " returned_bytes=" << reply->data().size();
+                else if (request.operation() == wire::Request::FETCH_ADD)
+                    line << " previous=" << reply->previous();
+            }
+        }
+        // Keep complete log lines together across callback/worker threads.
+        static std::mutex log_mutex;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        std::cerr << line.str() << std::endl;
+    } catch (...) {
+        // Optional diagnostics must not change operation results or cleanup.
+    }
+}
+
+void GrpcPeer::finish_incoming(grpc::ServerUnaryReactor* reactor,
+                                const wire::Request& request, const wire::Reply& reply,
+                                const grpc::Status& status) {
+    log_request(request, &reply, &status);
+    reactor->Finish(status);
+}
+
 grpc::ServerUnaryReactor* GrpcPeer::Execute(grpc::CallbackServerContext* context,
                                             const wire::Request* request,
                                             wire::Reply* reply) {
+    log_request(*request);
     // Reject invalid membership/size and overload before queueing any work.
     Incoming* reactor = nullptr;
     try {
@@ -234,7 +283,7 @@ grpc::ServerUnaryReactor* GrpcPeer::Execute(grpc::CallbackServerContext* context
             reply->set_code(static_cast<std::uint32_t>(valid.code()));
             reply->set_message(valid.message());
             auto* rejected = context->DefaultReactor();
-            rejected->Finish(grpc::Status::OK);
+            finish_incoming(rejected, *request, *reply, grpc::Status::OK);
             return rejected;
         }
         auto admitted = receiving_.acquire(request->sender(), request_bytes(*request));
@@ -243,7 +292,7 @@ grpc::ServerUnaryReactor* GrpcPeer::Execute(grpc::CallbackServerContext* context
             reply->set_code(static_cast<std::uint32_t>(admitted.status().code()));
             reply->set_message(admitted.status().message());
             auto* rejected = context->DefaultReactor();
-            rejected->Finish(grpc::Status::OK);
+            finish_incoming(rejected, *request, *reply, grpc::Status::OK);
             return rejected;
         }
         reactor = new Incoming(*this, std::move(admitted.value()));
@@ -252,27 +301,30 @@ grpc::ServerUnaryReactor* GrpcPeer::Execute(grpc::CallbackServerContext* context
             std::min(remaining, std::chrono::system_clock::duration(request_timeout)));
         auto submitted = worker_.submit(request->sender(), request_bytes(*request),
             [this, context, request, reply, reactor] {
-                reactor->Finish(execute_request(context, request, reply));
-            }, deadline, [reactor](ErrorCode, bool running) {
+                const auto status = execute_request(context, request, reply);
+                finish_incoming(reactor, *request, *reply, status);
+            }, deadline, [this, request, reply, reactor](ErrorCode, bool running) {
                 // A running handler owns reply/storage until it returns.
-                if (!running) reactor->Finish({grpc::StatusCode::DEADLINE_EXCEEDED,
-                                              "request expired before execution"});
+                if (!running) finish_incoming(reactor, *request, *reply,
+                    {grpc::StatusCode::DEADLINE_EXCEEDED, "request expired before execution"});
             });
         if (submitted.ok()) reactor->ticket = std::move(submitted.value());
         else {
             reply->set_code(static_cast<std::uint32_t>(submitted.status().code()));
             reply->set_message(submitted.status().message());
-            reactor->Finish(grpc::Status::OK);
+            finish_incoming(reactor, *request, *reply, grpc::Status::OK);
         }
     } catch (const std::bad_alloc&) {
         auto* failed = reactor ? static_cast<grpc::ServerUnaryReactor*>(reactor)
                                : context->DefaultReactor();
-        failed->Finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "queue allocation failed"});
+        finish_incoming(failed, *request, *reply,
+                        {grpc::StatusCode::RESOURCE_EXHAUSTED, "queue allocation failed"});
         return failed;
     } catch (const std::length_error&) {
         auto* failed = reactor ? static_cast<grpc::ServerUnaryReactor*>(reactor)
                                : context->DefaultReactor();
-        failed->Finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "queue is too large"});
+        finish_incoming(failed, *request, *reply,
+                        {grpc::StatusCode::RESOURCE_EXHAUSTED, "queue is too large"});
         return failed;
     }
     return reactor;

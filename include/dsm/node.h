@@ -11,7 +11,10 @@ public:
     // start later. Remote calls have a two-second deadline and no retries.
     // Optional local keys: scheduler=fifo|drr|scrr; drr_quantum applies to DRR;
     // metrics=true enables diagnostics (default false).
-    static Result<std::unique_ptr<Node>> start_from_file(const std::string& path);
+    // verbose logs received remote requests/results to stderr for demos;
+    // default false. Keep disabled for performance measurements.
+    static Result<std::unique_ptr<Node>> start_from_file(const std::string& path,
+                                                       bool verbose = false);
     // Closes the listener and rejects new Region calls. Calls already in
     // progress retain their state until they return.
     ~Node();

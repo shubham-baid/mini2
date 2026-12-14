@@ -110,6 +110,16 @@ if(BUILD_TESTING)
                 $<TARGET_FILE:dsm_bench>)
     set_tests_properties(benchmark_csv PROPERTIES TIMEOUT 180)
 
+    add_test(NAME lan_benchmark_workflow
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/lan_benchmark_test.py"
+                $<TARGET_FILE:dsm_bench>)
+    set_tests_properties(lan_benchmark_workflow PROPERTIES TIMEOUT 45)
+
+    add_test(NAME three_pc_benchmark_workflow
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/three_pc_benchmark_test.py"
+                $<TARGET_FILE:dsm_bench>)
+    set_tests_properties(three_pc_benchmark_workflow PROPERTIES TIMEOUT 45)
+
     add_test(NAME network_two_process
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/network_test.py"
                 $<TARGET_FILE:peer_demo>)

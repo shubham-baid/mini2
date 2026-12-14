@@ -146,11 +146,11 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: async_demo <config>\n";
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string(argv[2]) != "--verbose")) {
+        std::cerr << "Usage: async_demo <config> [--verbose]\n";
         return 1;
     }
-    auto started = dsm::Node::start_from_file(argv[1]);
+    auto started = dsm::Node::start_from_file(argv[1], argc == 3);
     if (!started.ok()) {
         std::cerr << started.status().message() << '\n';
         return 1;

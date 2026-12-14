@@ -1,0 +1,11 @@
+{
+  "status": "stopped_at_user_request",
+  "completed_cases": 62,
+  "planned_cases": 90,
+  "completed_full_repetitions": 3,
+  "unfinished_or_unverified_cases": [
+    "scheduler-tuned-scrr-q0-r4"
+  ],
+  "follow_up_4k_started": false,
+  "note": "Only completed checked cases appear in summary.csv and combined.csv. Metadata describes the planned run, not a completed five-repetition experiment. Raw case files remain in build-release/results-repeated."
+}

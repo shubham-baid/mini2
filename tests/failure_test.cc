@@ -43,10 +43,10 @@ public:
     std::atomic<unsigned> increments{0};
 
 protected:
-    grpc::Status Execute(grpc::ServerContext* context,
-                         const dsm::wire::Request* request,
-                         dsm::wire::Reply* reply) override {
-        auto status = GrpcPeer::Execute(context, request, reply);
+    grpc::Status execute_request(grpc::CallbackServerContext* context,
+                                 const dsm::wire::Request* request,
+                                 dsm::wire::Reply* reply) override {
+        auto status = GrpcPeer::execute_request(context, request, reply);
         if (!status.ok() || reply->code() != 0) return status;
         if (request->operation() == dsm::wire::Request::FETCH_ADD) ++increments;
         std::unique_lock<std::mutex> lock(mutex_);
@@ -89,7 +89,7 @@ struct Pair {
         {0, "127.0.0.1", static_cast<std::uint16_t>(files.port())},
         {1, "127.0.0.1", static_cast<std::uint16_t>(files.port())}};
     dsm::RegionRegistry regions;
-    FaultPeer owner{1, members, regions};
+    FaultPeer owner{1, members, regions, test_scheduler};
     std::unique_ptr<dsm::Node> client;
 
     Pair() {
@@ -164,7 +164,7 @@ void deadline_after_mutation() {
     const auto region = pair.counter();
     pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::delayed);
     const auto begin = std::chrono::steady_clock::now();
-    auto pending = std::async(std::launch::async, [&] { return region.fetch_add(0, 1); });
+    auto pending = region.fetch_add_async(0, 1);
     pair.owner.wait_applied();
     CHECK(pair.value() == 1);
     CHECK(pending.wait_for(4s) == std::future_status::ready);
@@ -181,7 +181,7 @@ void client_closes_with_call_active() {
     Pair pair;
     const auto region = pair.counter();
     pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::delayed);
-    auto pending = std::async(std::launch::async, [&] { return region.fetch_add(0, 1); });
+    auto pending = region.fetch_add_async(0, 1);
     pair.owner.wait_applied();
     const auto client_port = pair.members[0].port;
     pair.client.reset();
@@ -205,7 +205,7 @@ void owner_shuts_down_with_call_active(bool expire_grace) {
     Pair pair;
     const auto region = pair.counter();
     pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::delayed);
-    auto pending = std::async(std::launch::async, [&] { return region.fetch_add(0, 1); });
+    auto pending = region.fetch_add_async(0, 1);
     pair.owner.wait_applied();
     auto stopping = std::async(std::launch::async, [&] { pair.owner.shutdown(); });
     CHECK(stopping.wait_for(50ms) == std::future_status::timeout);
@@ -246,13 +246,53 @@ void owner_shuts_down_with_call_active(bool expire_grace) {
     CHECK(!pair.client->open_region("counter").ok());
     pair.owner.shutdown(); // Safe to call again during destruction.
 }
+
+void async_submission_does_not_wait() {
+    Pair pair;
+    const auto region = pair.counter();
+    pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::delayed);
+    auto first = region.fetch_add_async(0, 1);
+    pair.owner.wait_applied();
+    CHECK(first.wait_for(0ms) == std::future_status::timeout);
+    std::vector<std::future<dsm::Result<std::uint64_t>>> more;
+    for (unsigned i = 0; i < 16; ++i) more.push_back(region.fetch_add_async(0, 1));
+    // A remote owner's blocked memory worker does not block this node's worker.
+    CHECK(pair.client->create_region("shared.data", 8).ok());
+    CHECK(first.wait_for(0ms) == std::future_status::timeout);
+    pair.owner.release();
+    CHECK(first.get().value() == 0);
+    std::vector<std::uint64_t> values;
+    for (auto& future : more) {
+        auto result = future.get();
+        CHECK(result.ok());
+        values.push_back(result.value());
+    }
+    std::sort(values.begin(), values.end());
+    for (unsigned i = 0; i < values.size(); ++i) CHECK(values[i] == i + 1);
+    CHECK(pair.value() == 17);
+
+    pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::unavailable);
+    CHECK(region.fetch_add_async(0, 1).get().status().code() == ErrorCode::peer_unavailable);
+    CHECK(pair.value() == 18);
+
+    pair.owner.arm(dsm::wire::Request::FETCH_ADD, FaultPeer::Fault::delayed);
+    {
+        auto discarded = region.fetch_add_async(0, 1);
+        pair.owner.wait_applied();
+        CHECK(discarded.wait_for(0ms) == std::future_status::timeout);
+    } // Dropping a future neither waits for nor cancels its request.
+    pair.owner.release();
+    CHECK(pair.value() == 19);
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    configure_test_scheduler(argc, argv);
     lost_and_invalid_replies();
     deadline_after_mutation();
     client_closes_with_call_active();
     owner_shuts_down_with_call_active(false);
     owner_shuts_down_with_call_active(true);
+    async_submission_does_not_wait();
     std::cout << "All failure-handling tests passed\n";
 }

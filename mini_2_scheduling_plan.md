@@ -2,7 +2,7 @@
 
 **Stage 2: Extend the [working V1 library](mini_2_design_plan.md).** We selected Option A (original options 1 + 2) from the [focus options](mini_2_focus_options.md): async operations plus fair scheduling.
 
-This is a proposed design, not a description of implemented features.
+**Progress:** steps 1-4 are implemented. Step 5 has local CSV benchmarks, opt-in metrics, local tests, and a partial repeated local run. See the [README](README.md#6-run-the-benchmarks) for commands. Physical two-PC verification and final measurements remain pending.
 
 ## 1. What we are exploring
 
@@ -31,17 +31,20 @@ Blocking or async call -> gRPC -> queue per sending peer -> scheduler
 
 The worker picks one request, calls the registry, and completes its reply. gRPC callbacks enqueue and return promptly. Async owner-side handling lets requests wait without tying up a handler thread each.
 
+Selection is local config: `scheduler=fifo` (default), `scheduler=drr`, or `scheduler=scrr`. DRR accepts optional `drr_quantum=8192` in bytes (1-1048576); it is invalid for other policies. These settings do not change membership or public API calls. The owner schedules by source peer ID, including its own local requests, across all regions and connections.
+
 ## 3. Public API and contracts
 
-Blocking methods keep their V1 signatures. Add these methods to `Region`:
+Blocking methods keep their V1 signatures. `Region` also provides:
 
 ```cpp
-std::future<Status> put_async(offset, Bytes data);
-std::future<Result<Bytes>> get_async(offset, length);
-std::future<Result<uint64_t>> fetch_add_async(offset, increment);
+std::future<Status> put_async(std::size_t offset, Bytes data) const;
+std::future<Result<Bytes>> get_async(std::size_t offset, std::size_t length) const;
+std::future<Result<std::uint64_t>> fetch_add_async(
+    std::size_t offset, std::uint64_t increment) const;
 ```
 
-These are signature sketches. Use standard C++ types in the implementation.
+These methods and the capacity/deadline rules below are implemented.
 
 | Concern | Contract |
 |---|---|
@@ -49,7 +52,7 @@ These are signature sketches. Use standard C++ types in the implementation.
 | Async calls | Return a future; `future.get()` waits for the final result |
 | Success | Same guarantee in both styles: a successful write has updated owner memory |
 | Buffer lifetime | Async put owns its byte buffer; move it into the call to avoid an extra caller-side copy |
-| Errors | Validation/capacity failures produce a ready future containing an error; no exception-based application error API |
+| Errors | Validation/sender-capacity failures produce ready futures; owner rejections arrive in RPC results. Errors remain Status/Result values. |
 | Ordering | No ordering promise for overlapping async calls; wait before issuing a dependent operation |
 | Capacity/deadline | Timeout covers submission through completion; return errors without silent retries. A sent mutation can have an unknown outcome after timeout. |
 
@@ -61,7 +64,7 @@ After opening a region as in V1, choose either style. The examples perform the s
 
 ```cpp
 // Blocking: next-batch preparation starts after remote completion.
-auto result = region.put(0, std::move(batch));
+auto result = region.put(0, batch);
 if (!result.ok()) return result;
 auto next_batch = prepare_next_batch();
 ```
@@ -76,9 +79,11 @@ if (!result.ok()) return result;
 
 ## 4. Queues and schedulers
 
-Start with a 1 MiB request limit and, per sending peer, at most 64 pending operations and 8 MiB of reserved payload/response data. Apply matching sender limits and cap gRPC messages. Count queued and running work until its retained buffers are released. Return `would_block` when capacity is unavailable.
+Implemented limits: 1 MiB per put/get, and per sending peer at most 64 pending operations and 8 MiB of reserved payload/response data. Matching sender limits apply per destination. gRPC messages are capped at 2 MiB including metadata. Count queued, running, and cleanup work until retained buffers are released. Return `would_block` when capacity is unavailable; slot cleanup can finish shortly after a future becomes ready.
 
 Separate limits give each configured peer its own capacity, so bulk clients cannot consume the interactive peer's allowance. With fixed membership the total is bounded by the number of peers. These are application-buffer limits, not a bound on all gRPC/process memory.
+
+Both local and remote calls keep a two-second budget from submission, without restarting it at the owner. Expired queued work is removed without execution or policy charge. Running work retains its reservation through cleanup and can leave a mutation's outcome unknown after timeout. Unexpired accepted work drains during shutdown. All policies share the same worker, limits, and cleanup path.
 
 | Policy | Rule |
 |---|---|
@@ -90,17 +95,19 @@ Charge put by payload size, get by requested response size, and fetch-add by eig
 
 Implement DRR and SCRR-basic directly from their papers. Verify several hand-worked rounds, queue reactivation, and clock/credit boundaries. For expired queued requests, skip the mutation and release resources through the usual completion path; test scheduler bookkeeping too.
 
+The implemented core uses equal weights, integer byte costs, and SCRR start tags. Explicit current/next-round lists keep the clock fixed within a round; reactivated peers join the RR tail. Cancellation spends no credit and recomputes later SCRR tags from original arrival clocks. Full-idle clock updates preserve monotonicity. There are no networking types or threads in this core.
+
 **Keep extra variants optional:** enhanced SCRR adds burst-handling rules. If we implement those, include DRR with comparable sparse-flow handling as a control. SCRR-basic alone does not justify claims about the full paper's burst optimizations.
 
 ## 5. Implementation order
 
 | Step | Add | Finished when |
 |---|---|---|
-| 1 | Futures, promises, async gRPC, FIFO queue, memory worker | Blocking and async calls return the same results/errors |
-| 2 | Per-peer limits, deadlines, shutdown handling | Overload is explicit; buffers and pending work are released |
-| 3 | Pure DRR/SCRR scheduling logic and trace test | Credits, virtual clocks, and byte service match worked examples |
-| 4 | Connect policies to the same worker | Every policy preserves remote memory correctness |
-| 5 | One benchmark program with API and scheduler modes | Repeatable two-computer results and checked data |
+| 1 (done) | Futures, promises, async gRPC, FIFO queue, memory worker | Blocking/async equivalence, buffer lifetime, FIFO, and remote pipelining tests pass |
+| 2 (done) | Per-peer limits, deadlines, shutdown handling | Count/byte overload, peer isolation, queued expiry, and cleanup tests pass |
+| 3 (done) | Pure DRR/SCRR scheduling logic and trace test | Worked credits/clocks, size changes, reactivation, cancellation, and sustained progress tests pass |
+| 4 (done) | Connect policies to the same worker | Dispatch-order tests and local/remote correctness, overload, deadline, and shutdown tests pass for every policy |
+| 5 (local implementation done) | One benchmark program with API and scheduler modes, CSVs, and verified data | Local tests pass; final two-computer repeated measurements remain pending |
 
 Extend `include/dsm/` and `src/` for Node/Region async support; keep scheduling in `src/scheduling/`. Add lifecycle/integration tests and `bench/dsm_bench.cc`. Reuse the current local tests. Do not redesign storage while comparing schedulers.
 

@@ -2,6 +2,7 @@
 
 #include "dsm/region_registry.h"
 
+#include <future>
 #include <memory>
 #include <string>
 
@@ -24,6 +25,15 @@ public:
     Result<Bytes> get(std::size_t offset, std::size_t byte_size) const;
     Result<std::uint64_t> fetch_add(std::size_t offset,
                                     std::uint64_t increment) const;
+
+    // Owns the put buffer. Wait for completion before a dependent operation;
+    // overlapping calls have no promised execution order.
+    // Put/get transfers are limited to 1 MiB. Full per-peer capacity returns
+    // would_block; the two-second deadline includes owner queueing.
+    std::future<Status> put_async(std::size_t offset, Bytes data) const;
+    std::future<Result<Bytes>> get_async(std::size_t offset, std::size_t byte_size) const;
+    std::future<Result<std::uint64_t>> fetch_add_async(
+        std::size_t offset, std::uint64_t increment) const;
 
 private:
     friend class Node;

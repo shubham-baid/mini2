@@ -3,15 +3,15 @@
 #include <grpc/impl/channel_arg_names.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <new>
 
 namespace dsm::detail {
 namespace {
 constexpr std::uint32_t protocol_version = 1;
-constexpr int max_message_bytes = 65 * 1024 * 1024; // 64 MiB region + metadata.
-constexpr auto rpc_timeout = std::chrono::seconds(2);
 
 std::string endpoint(const Peer& peer) {
     const auto host = peer.host.find(':') != std::string::npos && peer.host.front() != '['
@@ -31,6 +31,47 @@ Status transport_status(const grpc::Status& status, bool mutation) {
     if (mutation) message += "; outcome unknown: the mutation may have applied";
     return {code, std::move(message)};
 }
+// Shared by local completion and gRPC's client callback.
+Result<wire::Reply> reply_result(wire::Reply reply, const grpc::Status& status,
+                                bool mutation) {
+    if (!status.ok()) return transport_status(status, mutation);
+    if (reply.code() > static_cast<std::uint32_t>(ErrorCode::would_block))
+        return Status{ErrorCode::transport_error, mutation
+            ? "unknown remote error code; mutation outcome unknown"
+            : "unknown remote error code"};
+    if (reply.code() != 0)
+        return Status{static_cast<ErrorCode>(reply.code()), reply.message()};
+    return reply;
+}
+
+std::size_t request_bytes(const wire::Request& request) {
+    if (request.operation() == wire::Request::GET)
+        return std::max<std::size_t>(1, static_cast<std::size_t>(request.size()));
+    if (request.operation() == wire::Request::FETCH_ADD) return 8;
+    return std::max<std::size_t>(1, request.data().size());
+}
+
+Status timed_out(bool mutation) {
+    return {ErrorCode::deadline_exceeded, mutation
+        ? "deadline exceeded; outcome unknown: the mutation may have applied"
+        : "deadline exceeded"};
+}
+
+struct PendingCall {
+    // Declared first: release the reservations after all retained buffers.
+    PeerBudget::Lease sending, receiving;
+    grpc::ClientContext context;
+    wire::Request request;
+    wire::Reply reply;
+    GrpcPeer::Completion complete;
+    std::atomic<bool> completed{false};
+    PendingCall(wire::Request input, GrpcPeer::Completion done, PeerBudget::Lease lease)
+        : sending(std::move(lease)), request(std::move(input)), complete(std::move(done)) {}
+    void finish(Result<wire::Reply> result) {
+        if (!completed.exchange(true)) complete(std::move(result));
+    }
+};
+
 }  // namespace
 
 PeerId owner_for(const std::string& name, const std::vector<Peer>& peers) {
@@ -43,13 +84,18 @@ PeerId owner_for(const std::string& name, const std::vector<Peer>& peers) {
     return peers[hash % peers.size()].id;
 }
 
-GrpcPeer::GrpcPeer(PeerId self, const std::vector<Peer>& peers, RegionRegistry& regions)
-    : self_(self), peers_(peers), regions_(regions) {
+GrpcPeer::GrpcPeer(PeerId self, const std::vector<Peer>& peers, RegionRegistry& regions,
+                   SchedulerOptions options)
+    : self_(self), peers_(peers), regions_(regions), options_(options),
+      metrics_(options.metrics), worker_(options, &metrics_) {
     grpc::ChannelArguments args;
     args.SetInt(GRPC_ARG_ENABLE_RETRIES, 0);
     args.SetMaxReceiveMessageSize(max_message_bytes);
     args.SetMaxSendMessageSize(max_message_bytes);
     for (const auto& peer : peers_) {
+        sending_.add_peer(peer.id);
+        receiving_.add_peer(peer.id);
+        metrics_.add_peer(peer.id);
         membership_ += std::to_string(peer.id) + "," + peer.host + "," +
             std::to_string(peer.port) + "\n";
         stubs_.push_back(wire::Memory::NewStub(grpc::CreateCustomChannel(
@@ -74,47 +120,172 @@ Status GrpcPeer::start() {
 
 GrpcPeer::~GrpcPeer() { shutdown(); }
 
+NodeStatistics GrpcPeer::statistics() const {
+    auto result = metrics_.snapshot();
+    result.scheduler = options_.policy == Scheduler::fifo ? "fifo" :
+        options_.policy == Scheduler::drr ? "drr" : "scrr";
+    result.quantum = options_.policy == Scheduler::drr ? options_.quantum : 0;
+    return result;
+}
+
 void GrpcPeer::shutdown() {
     if (server_) {
-        server_->Shutdown(std::chrono::system_clock::now() + rpc_timeout);
+        server_->Shutdown(std::chrono::system_clock::now() + request_timeout);
         server_->Wait();
         server_.reset();
     }
+    worker_.stop();
 }
 
-Result<wire::Reply> GrpcPeer::call(PeerId owner, wire::Request request) {
+Result<wire::Reply> GrpcPeer::call(PeerId owner, wire::Request request, Deadline deadline) {
+    auto promise = std::make_shared<std::promise<Result<wire::Reply>>>();
+    auto future = promise->get_future();
+    call_async(owner, std::move(request), [promise](Result<wire::Reply> result) {
+        promise->set_value(std::move(result));
+    }, deadline);
+    return future.get();
+}
+
+void GrpcPeer::call_async(PeerId owner, wire::Request request, Completion complete,
+                          Deadline deadline) {
     const bool mutation = request.operation() == wire::Request::CREATE ||
         request.operation() == wire::Request::PUT ||
         request.operation() == wire::Request::FETCH_ADD;
     const auto peer = std::find_if(peers_.begin(), peers_.end(), [owner](const Peer& p) {
         return p.id == owner;
     });
-    if (peer == peers_.end()) return Status{ErrorCode::invalid_argument, "unknown peer"};
+    if (peer == peers_.end()) {
+        complete(Status{ErrorCode::invalid_argument, "unknown peer"});
+        return;
+    }
     request.set_version(protocol_version);
     request.set_membership(membership_);
     request.set_sender(self_);
     request.set_receiver(owner);
-    grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() + rpc_timeout);
-    wire::Reply reply;
-    const auto result = stubs_[static_cast<std::size_t>(peer - peers_.begin())]->Execute(
-        &context, request, &reply);
-    if (!result.ok()) return transport_status(result, mutation);
-    if (reply.code() > static_cast<std::uint32_t>(ErrorCode::configuration_mismatch))
-        return Status{ErrorCode::transport_error, mutation
-            ? "unknown remote error code; mutation outcome unknown"
-            : "unknown remote error code"};
-    if (reply.code() != 0)
-        return Status{static_cast<ErrorCode>(reply.code()), reply.message()};
-    return reply;
+    // Sender checks use the same size rules; ownership is checked by the owner.
+    if ((request.operation() == wire::Request::GET && request.size() > max_request_bytes) ||
+        request.data().size() > max_request_bytes || request.ByteSizeLong() > max_message_bytes) {
+        complete(Status{ErrorCode::resource_exhausted, "request exceeds transfer/message limit"});
+        return;
+    }
+    if (Clock::now() >= deadline) {
+        complete(Status{ErrorCode::deadline_exceeded, "deadline exceeded before submission"});
+        return;
+    }
+    auto reserved = sending_.acquire(owner, request_bytes(request));
+    if (!reserved.ok()) { complete(reserved.status()); return; }
+    auto pending = std::make_shared<PendingCall>(std::move(request), std::move(complete),
+                                                std::move(reserved.value()));
+    auto finish = [pending, mutation, deadline](grpc::Status status) {
+        try {
+            if (Clock::now() >= deadline) pending->finish(timed_out(mutation));
+            else pending->finish(reply_result(std::move(pending->reply), status, mutation));
+        } catch (const std::bad_alloc&) {
+            pending->finish(Status{ErrorCode::resource_exhausted, mutation
+                ? "reply allocation failed; mutation outcome unknown" : "reply allocation failed"});
+        } catch (const std::length_error&) {
+            pending->finish(Status{ErrorCode::resource_exhausted, mutation
+                ? "reply size is not representable; mutation outcome unknown"
+                : "reply size is not representable"});
+        }
+    };
+    if (owner == self_) {
+        const auto valid = validate(pending->request);
+        if (!valid.ok()) { pending->finish(valid); return; }
+        auto admitted = receiving_.acquire(self_, request_bytes(pending->request));
+        if (!admitted.ok()) { metrics_.rejected(self_); pending->finish(admitted.status()); return; }
+        pending->receiving = std::move(admitted.value());
+        auto submitted = worker_.submit(self_, request_bytes(pending->request), [this, pending, finish] {
+                finish(execute_request(nullptr, &pending->request, &pending->reply));
+            }, deadline, [pending, mutation](ErrorCode, bool running) {
+                pending->finish(running ? timed_out(mutation) :
+                    Status{ErrorCode::deadline_exceeded, "request expired before execution"});
+            });
+        if (!submitted.ok()) pending->finish(submitted.status());
+        return;
+    }
+    // Preserve the original remaining budget rather than restarting a timeout.
+    pending->context.set_deadline(std::chrono::system_clock::now() +
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(deadline - Clock::now()));
+    stubs_[static_cast<std::size_t>(peer - peers_.begin())]->async()->Execute(
+        &pending->context, &pending->request, &pending->reply, std::move(finish));
 }
 
-grpc::Status GrpcPeer::Execute(grpc::ServerContext* context,
-                               const wire::Request* request, wire::Reply* reply) {
-    if (context->IsCancelled())
+class GrpcPeer::Incoming final : public grpc::ServerUnaryReactor {
+public:
+    Incoming(GrpcPeer& owner, PeerBudget::Lease lease)
+        : lease_(std::move(lease)), owner_(owner) {}
+    MemoryWorker::Ticket ticket;
+    void OnCancel() override { owner_.worker_.cancel(ticket); }
+    void OnDone() override { delete this; } // Reservation lasts through RPC cleanup.
+private:
+    PeerBudget::Lease lease_;
+    GrpcPeer& owner_;
+};
+
+grpc::ServerUnaryReactor* GrpcPeer::Execute(grpc::CallbackServerContext* context,
+                                            const wire::Request* request,
+                                            wire::Reply* reply) {
+    // Reject invalid membership/size and overload before queueing any work.
+    Incoming* reactor = nullptr;
+    try {
+        const auto valid = validate(*request);
+        if (!valid.ok()) {
+            reply->set_code(static_cast<std::uint32_t>(valid.code()));
+            reply->set_message(valid.message());
+            auto* rejected = context->DefaultReactor();
+            rejected->Finish(grpc::Status::OK);
+            return rejected;
+        }
+        auto admitted = receiving_.acquire(request->sender(), request_bytes(*request));
+        if (!admitted.ok()) {
+            metrics_.rejected(request->sender());
+            reply->set_code(static_cast<std::uint32_t>(admitted.status().code()));
+            reply->set_message(admitted.status().message());
+            auto* rejected = context->DefaultReactor();
+            rejected->Finish(grpc::Status::OK);
+            return rejected;
+        }
+        reactor = new Incoming(*this, std::move(admitted.value()));
+        const auto remaining = context->deadline() - std::chrono::system_clock::now();
+        const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+            std::min(remaining, std::chrono::system_clock::duration(request_timeout)));
+        auto submitted = worker_.submit(request->sender(), request_bytes(*request),
+            [this, context, request, reply, reactor] {
+                reactor->Finish(execute_request(context, request, reply));
+            }, deadline, [reactor](ErrorCode, bool running) {
+                // A running handler owns reply/storage until it returns.
+                if (!running) reactor->Finish({grpc::StatusCode::DEADLINE_EXCEEDED,
+                                              "request expired before execution"});
+            });
+        if (submitted.ok()) reactor->ticket = std::move(submitted.value());
+        else {
+            reply->set_code(static_cast<std::uint32_t>(submitted.status().code()));
+            reply->set_message(submitted.status().message());
+            reactor->Finish(grpc::Status::OK);
+        }
+    } catch (const std::bad_alloc&) {
+        auto* failed = reactor ? static_cast<grpc::ServerUnaryReactor*>(reactor)
+                               : context->DefaultReactor();
+        failed->Finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "queue allocation failed"});
+        return failed;
+    } catch (const std::length_error&) {
+        auto* failed = reactor ? static_cast<grpc::ServerUnaryReactor*>(reactor)
+                               : context->DefaultReactor();
+        failed->Finish({grpc::StatusCode::RESOURCE_EXHAUSTED, "queue is too large"});
+        return failed;
+    }
+    return reactor;
+}
+
+grpc::Status GrpcPeer::execute_request(grpc::CallbackServerContext* context,
+                                       const wire::Request* request, wire::Reply* reply) {
+    if (context && (context->IsCancelled() ||
+                    std::chrono::system_clock::now() >= context->deadline()))
         return {grpc::StatusCode::CANCELLED, "request expired before execution"};
     try {
         const auto status = execute(*request, *reply);
+        metrics_.executed(request->sender(), request_bytes(*request), status.ok());
         reply->set_code(static_cast<std::uint32_t>(status.code()));
         reply->set_message(status.message());
     } catch (const std::bad_alloc&) {
@@ -125,7 +296,7 @@ grpc::Status GrpcPeer::Execute(grpc::ServerContext* context,
     return grpc::Status::OK;
 }
 
-Status GrpcPeer::execute(const wire::Request& request, wire::Reply& reply) {
+Status GrpcPeer::validate(const wire::Request& request) const {
     if (request.version() != protocol_version || request.membership() != membership_ ||
         request.receiver() != self_)
         return {ErrorCode::configuration_mismatch, "peer lists or protocol versions differ"};
@@ -139,6 +310,18 @@ Status GrpcPeer::execute(const wire::Request& request, wire::Reply& reply) {
     if (request.offset() > std::numeric_limits<std::size_t>::max() ||
         request.size() > std::numeric_limits<std::size_t>::max())
         return {ErrorCode::out_of_bounds, "range is not representable on this peer"};
+    if (request.operation() < wire::Request::CREATE ||
+        request.operation() > wire::Request::FETCH_ADD)
+        return {ErrorCode::invalid_argument, "unknown operation"};
+    if (request.operation() != wire::Request::PUT && !request.data().empty())
+        return {ErrorCode::invalid_argument, "unexpected payload"};
+    if ((request.operation() == wire::Request::GET && request.size() > max_request_bytes) ||
+        request.data().size() > max_request_bytes || request.ByteSizeLong() > max_message_bytes)
+        return {ErrorCode::resource_exhausted, "request exceeds transfer/message limit"};
+    return {};
+}
+
+Status GrpcPeer::execute(const wire::Request& request, wire::Reply& reply) {
     const auto offset = static_cast<std::size_t>(request.offset());
     const auto size = static_cast<std::size_t>(request.size());
     switch (request.operation()) {

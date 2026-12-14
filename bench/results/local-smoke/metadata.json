@@ -1,0 +1,21 @@
+{
+  "binary": "/Users/ShubhamBaid/code/sjsu/275/mini2/build-release/dsm_bench",
+  "output": "/private/tmp/mini2-bench-release-sample",
+  "suite": "all",
+  "workloads": "tuned,changing,bursty,equal,overload",
+  "quanta": "1024,8192,65536",
+  "seconds": 0.25,
+  "warmup": 0.05,
+  "reps": 1,
+  "bulk": 2,
+  "window": 32,
+  "ops": 64,
+  "phase_seconds": 0.05,
+  "rate": 100000,
+  "quick": true,
+  "utc": "2026-12-14T02:25:13.869463+00:00",
+  "platform": "macOS-26.6.1-arm64-arm-64bit-Mach-O",
+  "python": "3.15.2 (main, Oct 25 2026, 16:57:51) [Clang 21.0.0 (clang-2100.3.34.2)]",
+  "binary_sha256": "0fce4f61e4b8b0944ac0b6f96cc9ac8aabcd7021cc473db852f95cc8226f1926",
+  "scope": "local smoke; not two-computer evidence"
+}

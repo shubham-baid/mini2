@@ -83,9 +83,9 @@ def ports(count):
             item.close()
 
 
-def config(folder, name, identity, endpoints):
+def config(folder, name, identity, endpoints, scheduler="fifo"):
     path = folder / name
-    path.write_text(f"self={identity}\n" + "".join(
+    path.write_text(f"self={identity}\nscheduler={scheduler}\n" + "".join(
         f"peer={index},127.0.0.1,{port}\n" for index, port in enumerate(endpoints)
     ))
     return path
@@ -103,9 +103,9 @@ def owner(name):
     return value % 2
 
 
-def run(binary, folder):
+def run(binary, folder, scheduler="fifo"):
     endpoints = ports(2)
-    configs = [config(folder, f"peer{i}.conf", i, endpoints) for i in range(2)]
+    configs = [config(folder, f"peer{i}.conf", i, endpoints, scheduler) for i in range(2)]
     peers = []
     try:
         peers = [Peer(binary, configs[0], 0)]
@@ -151,12 +151,15 @@ def run(binary, folder):
         assert sorted(old_values) == list(range(400))
         a.call("add counter 0 0", "OK 400")
 
-        # Exceed gRPC's usual 4 MiB receive default in both directions.
+        # Large regions remain supported; transfers use chunks of at most 1 MiB.
         large = next(f"large{i}" for i in range(100) if owner(f"large{i}") == 1)
         a.call(f"create {large} 5242880", "OK 1 5242880")
-        a.call(f"fill {large} 0 5242880 173", "OK")
-        a.call(f"check {large} 0 5242880 173", "OK")
-        b.call(f"check {large} 0 5242880 173", "OK")
+        is_error(a.call(f"fill {large} 0 1048577 173"), 6)
+        is_error(a.call(f"check {large} 0 1048577 173"), 6)
+        for offset in range(0, 5242880, 1048576):
+            a.call(f"fill {large} {offset} 1048576 173", "OK")
+            a.call(f"check {large} {offset} 1048576 173", "OK")
+            b.call(f"check {large} {offset} 1048576 173", "OK")
 
         a.crash()
         started = time.monotonic()
@@ -164,7 +167,7 @@ def run(binary, folder):
         assert time.monotonic() - started < 4
 
         # Different membership is rejected before a mutation reaches storage.
-        changed = config(folder, "changed.conf", 0, [ports(1)[0], endpoints[1]])
+        changed = config(folder, "changed.conf", 0, [ports(1)[0], endpoints[1]], scheduler)
         changed_peer = Peer(binary, changed, 0)
         peers.append(changed_peer)
         is_error(changed_peer.call("create counter 16"), 13)
@@ -196,7 +199,7 @@ def run(binary, folder):
     stalled = threading.Thread(target=stalled_server, daemon=True)
     stalled.start()
     stalled_config = config(folder, "stalled.conf", 0,
-                            [ports(1)[0], listener.getsockname()[1]])
+                            [ports(1)[0], listener.getsockname()[1]], scheduler)
     client = None
     try:
         client = Peer(binary, stalled_config, 0)
@@ -215,5 +218,6 @@ def run(binary, folder):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mini2-network-test-") as directory:
-        run(str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(directory))
+        run(str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(directory),
+            sys.argv[2] if len(sys.argv) > 2 else "fifo")
     print("Two-process remote memory, atomics, errors, and deadlines passed")

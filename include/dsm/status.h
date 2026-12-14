@@ -23,6 +23,7 @@ enum class ErrorCode {
     deadline_exceeded,
     transport_error,
     configuration_mismatch,
+    would_block,
 };
 
 class [[nodiscard]] Status {

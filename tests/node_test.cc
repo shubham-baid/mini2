@@ -40,6 +40,26 @@ void config_validation(ConfigFiles& files) {
         CHECK(!result.ok());
         CHECK(result.status().code() == ErrorCode::invalid_argument);
     }
+    for (const std::string settings : {
+            "metrics=1\n", "metrics=TRUE\n", "metrics=\n", "metrics=true\nmetrics=false\n",
+            "scheduler=unknown\n", "scheduler=DRR\n", "scheduler=\n",
+            "scheduler=fifo\nscheduler=drr\n", "drr_quantum=8192\n",
+            "scheduler=scrr\ndrr_quantum=8192\n", "scheduler=fifo\ndrr_quantum=1\n",
+            "scheduler=drr\ndrr_quantum=0\n", "scheduler=drr\ndrr_quantum=-1\n",
+            "scheduler=drr\ndrr_quantum=1048577\n", "scheduler=drr\ndrr_quantum=4x\n",
+            "scheduler=drr\ndrr_quantum=4294967296\n",
+            "scheduler=drr\ndrr_quantum=1\ndrr_quantum=2\n"}) {
+        const auto result = dsm::Node::start_from_file(files.write("self=0\n" + peer + settings));
+        CHECK(result.status().code() == ErrorCode::invalid_argument);
+    }
+    for (const std::string settings : {"metrics=true\n", "metrics=false\n", "scheduler=fifo\n", "scheduler=scrr\n",
+            "scheduler=drr\n", "drr_quantum=1\nscheduler=drr\n",
+            "scheduler = drr\ndrr_quantum = 1048576 # upper boundary\n"}) {
+        auto node = dsm::Node::start_from_file(files.write(files.single() + settings));
+        CHECK(node.ok());
+        auto created = node.value()->create_region("configured", 8);
+        CHECK(created.ok() && created.value().fetch_add(0, 1).value() == 0);
+    }
     const auto missing = dsm::Node::start_from_file((files.directory / "missing").string());
     CHECK(missing.status().code() == ErrorCode::io_error);
 
@@ -62,9 +82,9 @@ void deterministic_owners(ConfigFiles& files) {
     auto first = dsm::Node::start_from_file(files.write(
         "self=2\n" + c + a + b));
     auto second = dsm::Node::start_from_file(files.write(
-        b + c + "self=17\n" + a));
+        b + c + "self=17\nscheduler=drr\ndrr_quantum=1024\n" + a));
     auto third = dsm::Node::start_from_file(files.write(
-        "self=99\n" + a + b + c));
+        "self=99\nscheduler=scrr\n" + a + b + c));
     CHECK(first.ok() && second.ok() && third.ok());
     CHECK(first.value()->peer_count() == 3);
 
@@ -194,7 +214,8 @@ void protocol_validation(ConfigFiles& files) {
     request.set_operation(dsm::wire::Request::CREATE);
     CHECK(execute() == ErrorCode::ok);
     request.set_operation(dsm::wire::Request::GET);
-    request.set_size(std::numeric_limits<std::uint64_t>::max());
+    request.set_offset(std::numeric_limits<std::uint64_t>::max());
+    request.set_size(8);
     CHECK(execute() == ErrorCode::out_of_bounds);
 }
 

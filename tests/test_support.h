@@ -2,6 +2,7 @@
 
 #include "dsm/region.h"
 #include "memory.grpc.pb.h"
+#include "scheduling/memory_worker.h"
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
@@ -18,6 +19,19 @@
         std::exit(1); \
     } \
 } while (false)
+
+inline dsm::detail::SchedulerOptions test_scheduler;
+inline std::string test_scheduler_config;
+
+inline void configure_test_scheduler(int argc, char** argv) {
+    if (argc == 1) return; // Default suite also verifies old configs without new keys.
+    CHECK(argc == 2);
+    const std::string policy(argv[1]);
+    CHECK(policy == "fifo" || policy == "drr" || policy == "scrr");
+    test_scheduler.policy = policy == "drr" ? dsm::detail::Scheduler::drr :
+        policy == "scrr" ? dsm::detail::Scheduler::scrr : dsm::detail::Scheduler::fifo;
+    test_scheduler_config = "scheduler=" + policy + "\n";
+}
 
 // Unique temporary directory: tests do not depend on the working directory,
 // write into the source tree, or collide with another test process.
@@ -42,7 +56,7 @@ struct ConfigFiles {
     std::string write(const std::string& content) {
         const auto path = directory / (std::to_string(next++) + ".conf");
         std::ofstream output(path, std::ios::binary);
-        output << content;
+        output << test_scheduler_config << content;
         output.close();
         CHECK(output.good());
         return path.string();

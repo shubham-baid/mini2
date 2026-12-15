@@ -1,4 +1,4 @@
-"""Two real peer processes, using only Python's standard library as a driver."""
+"""Drive two blocking_demo processes using only Python's standard library."""
 import pathlib
 import queue
 import socket

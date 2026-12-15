@@ -1,4 +1,4 @@
-"""Drive the interactive async console against local and remote owners."""
+"""Drive async_demo against a blocking_demo owner and its own local memory."""
 import pathlib
 import subprocess
 import sys

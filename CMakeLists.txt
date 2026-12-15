@@ -36,24 +36,18 @@ else()
     target_compile_options(dsm PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_executable(local_core_demo examples/local_core_demo.cc)
-target_link_libraries(local_core_demo PRIVATE dsm::dsm)
-
-add_executable(node_demo examples/node_demo.cc)
-target_link_libraries(node_demo PRIVATE dsm::dsm)
-
-add_executable(peer_demo examples/peer_demo.cc)
-target_link_libraries(peer_demo PRIVATE dsm::dsm)
+# Blocking and async interactive consoles, followed by minimal API examples.
+add_executable(blocking_demo examples/blocking_demo.cc)
+target_link_libraries(blocking_demo PRIVATE dsm::dsm)
 
 add_executable(async_demo examples/async_demo.cc)
 target_link_libraries(async_demo PRIVATE dsm::dsm)
 
-add_executable(scheduler_trace examples/scheduler_trace.cc)
-target_include_directories(scheduler_trace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(scheduler_trace PRIVATE dsm::dsm)
+add_executable(blocking_basic examples/blocking_basic.cc)
+target_link_libraries(blocking_basic PRIVATE dsm::dsm)
 
-add_executable(dsm_bench bench/dsm_bench.cc)
-target_link_libraries(dsm_bench PRIVATE dsm::dsm)
+add_executable(async_basic examples/async_basic.cc)
+target_link_libraries(async_basic PRIVATE dsm::dsm)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -105,29 +99,14 @@ if(BUILD_TESTING)
     add_test(NAME metrics COMMAND metrics_test)
     set_tests_properties(metrics PROPERTIES TIMEOUT 30)
 
-    add_test(NAME benchmark_csv
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_test.py"
-                $<TARGET_FILE:dsm_bench>)
-    set_tests_properties(benchmark_csv PROPERTIES TIMEOUT 180)
-
-    add_test(NAME lan_benchmark_workflow
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/lan_benchmark_test.py"
-                $<TARGET_FILE:dsm_bench>)
-    set_tests_properties(lan_benchmark_workflow PROPERTIES TIMEOUT 45)
-
-    add_test(NAME three_pc_benchmark_workflow
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/three_pc_benchmark_test.py"
-                $<TARGET_FILE:dsm_bench>)
-    set_tests_properties(three_pc_benchmark_workflow PROPERTIES TIMEOUT 45)
-
     add_test(NAME network_two_process
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/network_test.py"
-                $<TARGET_FILE:peer_demo>)
+                $<TARGET_FILE:blocking_demo>)
     set_tests_properties(network_two_process PROPERTIES TIMEOUT 45)
 
     add_test(NAME async_two_process
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/async_network_test.py"
-                $<TARGET_FILE:peer_demo> $<TARGET_FILE:async_demo>)
+                $<TARGET_FILE:blocking_demo> $<TARGET_FILE:async_demo>)
     set_tests_properties(async_two_process PROPERTIES TIMEOUT 30)
 
     foreach(policy IN ITEMS drr scrr)
@@ -138,11 +117,11 @@ if(BUILD_TESTING)
             limits_deadlines_${policy} PROPERTIES TIMEOUT 30)
         add_test(NAME network_two_process_${policy}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/network_test.py"
-                    $<TARGET_FILE:peer_demo> ${policy})
+                    $<TARGET_FILE:blocking_demo> ${policy})
         set_tests_properties(network_two_process_${policy} PROPERTIES TIMEOUT 45)
         add_test(NAME async_two_process_${policy}
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/async_network_test.py"
-                    $<TARGET_FILE:peer_demo> $<TARGET_FILE:async_demo> ${policy})
+                    $<TARGET_FILE:blocking_demo> $<TARGET_FILE:async_demo> ${policy})
         set_tests_properties(async_two_process_${policy} PROPERTIES TIMEOUT 30)
     endforeach()
 endif()

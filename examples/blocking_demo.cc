@@ -97,7 +97,7 @@ std::string command(dsm::Node& node, const std::string& line) {
 
 int main(int argc, char** argv) {
     if (argc < 2 || argc > 3 || (argc == 3 && std::string(argv[2]) != "--verbose")) {
-        std::cerr << "Usage: peer_demo <config> [--verbose]\n";
+        std::cerr << "Usage: blocking_demo <config> [--verbose]\n";
         return 1;
     }
     auto started = dsm::Node::start_from_file(argv[1], argc == 3);
